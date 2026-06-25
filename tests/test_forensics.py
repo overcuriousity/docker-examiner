@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from docker_forensics import (
+    ContainerdImageStore,
     DockerRoot,
     OverlayMerger,
     ReportBuilder,
@@ -21,6 +23,7 @@ from docker_forensics import (
     fmt_size,
     fmt_ts,
 )
+from boltdb import BoltDB
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -516,3 +519,190 @@ class TestCmdExtract:
         assert exc_info.value.code == 1
         captured = capsys.readouterr()
         assert "not a directory" in captured.err.lower() or "is not a directory" in captured.err
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Containerd image store (uses real BoltDB copies shipped in the repo)
+# ──────────────────────────────────────────────────────────────────────────────
+
+PROJECT_ROOT = Path(__file__).parent.parent
+
+
+@pytest.fixture
+def containerd_store(tmp_path):
+    """Return a ContainerdImageStore backed by the copied host metadata."""
+    docker_root = tmp_path / "docker"
+    ctrd_root = tmp_path / "containerd"
+
+    (docker_root / "image").mkdir(parents=True)
+    shutil.copy(
+        PROJECT_ROOT / "identity-cache.db.copy",
+        docker_root / "image" / "identity-cache.db",
+    )
+
+    (ctrd_root / "io.containerd.content.v1.content" / "blobs" / "sha256").mkdir(
+        parents=True
+    )
+    (ctrd_root / "io.containerd.metadata.v1.bolt").mkdir(parents=True)
+    (ctrd_root / "io.containerd.snapshotter.v1.overlayfs").mkdir(parents=True)
+    shutil.copy(
+        PROJECT_ROOT / "containerd-meta.db.copy",
+        ctrd_root / "io.containerd.metadata.v1.bolt" / "meta.db",
+    )
+    shutil.copy(
+        PROJECT_ROOT / "containerd-snapshotter-metadata.db.copy",
+        ctrd_root / "io.containerd.snapshotter.v1.overlayfs" / "metadata.db",
+    )
+
+    return ContainerdImageStore(docker_root, ctrd_root)
+
+
+@pytest.fixture
+def containerd_docker_root(tmp_path):
+    """Return a DockerRoot that auto-detects the containerd image store."""
+    docker_root = tmp_path / "docker"
+    ctrd_root = docker_root / "containerd"
+
+    (docker_root / "image").mkdir(parents=True)
+    shutil.copy(
+        PROJECT_ROOT / "identity-cache.db.copy",
+        docker_root / "image" / "identity-cache.db",
+    )
+
+    (ctrd_root / "io.containerd.content.v1.content" / "blobs" / "sha256").mkdir(
+        parents=True
+    )
+    (ctrd_root / "io.containerd.metadata.v1.bolt").mkdir(parents=True)
+    (ctrd_root / "io.containerd.snapshotter.v1.overlayfs").mkdir(parents=True)
+    shutil.copy(
+        PROJECT_ROOT / "containerd-meta.db.copy",
+        ctrd_root / "io.containerd.metadata.v1.bolt" / "meta.db",
+    )
+    shutil.copy(
+        PROJECT_ROOT / "containerd-snapshotter-metadata.db.copy",
+        ctrd_root / "io.containerd.snapshotter.v1.overlayfs" / "metadata.db",
+    )
+
+    return DockerRoot(docker_root)
+
+
+class TestBoltDBReader:
+    def test_identity_cache_top_bucket(self):
+        with BoltDB(PROJECT_ROOT / "identity-cache.db.copy") as db:
+            assert "image-identity-cache-v1" in db.buckets()
+
+    def test_meta_db_images_bucket(self):
+        with BoltDB(PROJECT_ROOT / "containerd-meta.db.copy") as db:
+            v1 = db.bucket("v1")
+            moby = v1.get_bucket(b"moby")
+            images = moby.get_bucket(b"images")
+            assert images is not None
+
+    def test_snapshotter_metadata_bucket(self):
+        with BoltDB(PROJECT_ROOT / "containerd-snapshotter-metadata.db.copy") as db:
+            v1 = db.bucket("v1")
+            snapshots = v1.get_bucket(b"snapshots")
+            assert snapshots is not None
+
+
+class TestContainerdBackendSelection:
+    def test_containerd_backend_selected(self, containerd_docker_root):
+        from docker_forensics import ContainerdImageStore
+
+        assert isinstance(containerd_docker_root._image_store, ContainerdImageStore)
+
+    def test_classic_backend_when_imagedb_present(self, tmp_path):
+        root = tmp_path / "docker"
+        (root / "image" / "overlay2" / "imagedb" / "content" / "sha256").mkdir(
+            parents=True
+        )
+        dr = DockerRoot(root)
+        from docker_forensics import ClassicImageStore
+
+        assert isinstance(dr._image_store, ClassicImageStore)
+
+
+class TestContainerdImageStore:
+    def test_tags_parsed(self, containerd_store):
+        tags = containerd_store.image_tags()
+        assert "docker.io/library/nginx:1.25.5-alpine-slim" in tags.get(
+            "22414422d1ba07234d9b784f6453b4f150c0fa573ad0b62e163da12b68488ae1", []
+        )
+        assert "docker.io/library/redis:7.2.11-alpine" in tags.get(
+            "1a34bdba051ecd8a58ec8a3cc460acef697a1605e918149cc53d920673c1a0a7", []
+        )
+
+    def test_pull_sources(self, containerd_store):
+        nginx = containerd_store.image_pull_sources(
+            "22414422d1ba07234d9b784f6453b4f150c0fa573ad0b62e163da12b68488ae1"
+        )
+        assert "library/nginx" in nginx
+        redis = containerd_store.image_pull_sources(
+            "1a34bdba051ecd8a58ec8a3cc460acef697a1605e918149cc53d920673c1a0a7"
+        )
+        assert "library/redis" in redis
+
+    def test_snapshot_dir_mapping(self, containerd_store):
+        # Image-layer snapshots are keyed by "moby/<seq>/sha256:<chain_id>"
+        assert containerd_store._snapshot_to_dir[
+            "moby/101/sha256:83e65cec11dfb121e40f240ddc7a120e3937db4a156bd4b0463df954c5603d2f"
+        ] == "55"
+
+    def test_container_snapshot_names(self, containerd_store):
+        cid = "330a7c8bfec243337b3cebed5deaf36b1e58a35676611214cfe0b841ba98e1f9"
+        names = containerd_store._container_snapshot_names(cid)
+        assert len(names) == 2
+        assert names[0] == b"moby/126/" + cid.encode()
+        assert names[1] == (cid + "-init").encode()
+
+    def test_container_upper_and_init_ids(self, containerd_store):
+        cid = "330a7c8bfec243337b3cebed5deaf36b1e58a35676611214cfe0b841ba98e1f9"
+        assert containerd_store.container_upper_id(cid) == "68"
+        assert containerd_store.container_init_id(cid) == "67"
+
+    def test_image_cache_ids(self, containerd_store):
+        # Build a synthetic OCI config blob
+        diff_ids = ["sha256:" + "a" * 64, "sha256:" + "b" * 64]
+        cfg = {
+            "rootfs": {"diff_ids": diff_ids},
+            "architecture": "amd64",
+            "os": "linux",
+        }
+        cfg_bytes = json.dumps(cfg).encode()
+        cfg_digest = "sha256:" + hashlib.sha256(cfg_bytes).hexdigest()
+        blob_dir = containerd_store.content_dir / cfg_digest.removeprefix("sha256:")
+        blob_dir.write_bytes(cfg_bytes)
+
+        image_id = "syntheticimageid1234567890123456789012345678901234567890123456"
+        containerd_store._identity_map[image_id] = (cfg_digest, "linux/amd64")
+
+        cids = chain_id(diff_ids)
+        containerd_store._snapshot_to_dir["sha256:" + cids[0]] = "1000"
+        containerd_store._snapshot_to_dir["sha256:" + cids[1]] = "1001"
+
+        cache_ids = containerd_store.image_cache_ids(image_id)
+        assert cache_ids == ["1000", "1001"]
+
+    def test_layer_diff_dir(self, containerd_store):
+        fs_dir = containerd_store.snapshotter_dir / "snapshots" / "123" / "fs"
+        fs_dir.mkdir(parents=True)
+        assert containerd_store.layer_diff_dir("123") == fs_dir
+
+    def test_images_with_synthetic_config(self, containerd_store):
+        diff_ids = ["sha256:" + "c" * 64]
+        cfg = {
+            "rootfs": {"diff_ids": diff_ids},
+            "architecture": "amd64",
+            "os": "linux",
+        }
+        cfg_bytes = json.dumps(cfg).encode()
+        cfg_digest = "sha256:" + hashlib.sha256(cfg_bytes).hexdigest()
+        (containerd_store.content_dir / cfg_digest.removeprefix("sha256:")).write_bytes(
+            cfg_bytes
+        )
+
+        image_id = "syntheticimageid2"
+        containerd_store._identity_map[image_id] = (cfg_digest, "linux/amd64")
+        images = containerd_store.images()
+        ids = [img["id"] for img in images]
+        assert image_id in ids

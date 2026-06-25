@@ -26,6 +26,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import stat
@@ -81,27 +82,513 @@ def chain_id(diff_ids: list[str]) -> list[str]:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Docker layout reader
+# Containerd image store support
 # ──────────────────────────────────────────────────────────────────────────────
 
-class DockerRoot:
-    """Wraps a (possibly offline) Docker data directory."""
+def _decode_varint(data: bytes, offset: int) -> tuple[int, int]:
+    """Decode a protobuf varint; return (value, new_offset)."""
+    result = 0
+    shift = 0
+    while True:
+        b = data[offset]
+        result |= (b & 0x7F) << shift
+        offset += 1
+        if not (b & 0x80):
+            break
+        shift += 7
+    return result, offset
 
-    def __init__(self, root: Path):
-        # Accept both the raw mount and a path that already ends in var/lib/docker
-        for candidate in [root, root / "var" / "lib" / "docker", root / "lib" / "docker"]:
-            if (candidate / "overlay2").exists() or (candidate / "image").exists():
-                self.root = candidate
-                break
+
+def _parse_protobuf_strings(data: bytes) -> dict[int, bytes]:
+    """Parse a protobuf message and return field_number -> bytes for length-delimited fields."""
+    result: dict[int, bytes] = {}
+    i = 0
+    while i < len(data):
+        tag = data[i]
+        i += 1
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:  # varint
+            _, i = _decode_varint(data, i)
+        elif wire_type == 2:  # length-delimited
+            length, i = _decode_varint(data, i)
+            result[field_num] = data[i : i + length]
+            i += length
+        elif wire_type == 5:  # 32-bit
+            i += 4
+        elif wire_type == 1:  # 64-bit
+            i += 8
         else:
-            self.root = root  # best effort
+            break
+    return result
 
-        self.overlay2    = self.root / "overlay2"
-        self.image_db    = self.root / "image" / "overlay2"
-        self.containers  = self.root / "containers"
+
+def _parse_protobuf_repeated_strings(data: bytes) -> list[bytes]:
+    """Return all length-delimited string values found in a protobuf message."""
+    result: list[bytes] = []
+    i = 0
+    while i < len(data):
+        if i >= len(data):
+            break
+        tag = data[i]
+        i += 1
+        wire_type = tag & 0x07
+        if wire_type == 0:  # varint
+            _, i = _decode_varint(data, i)
+        elif wire_type == 2:  # length-delimited
+            length, i = _decode_varint(data, i)
+            if i + length <= len(data):
+                result.append(data[i : i + length])
+            i += length
+        elif wire_type == 5:  # 32-bit
+            i += 4
+        elif wire_type == 1:  # 64-bit
+            i += 8
+        else:
+            break
+    return result
+
+
+def _strip_sha256(digest: str) -> str:
+    return digest.removeprefix("sha256:")
+
+
+def _extract_gob_field(data: bytes, field: bytes, stop_fields: list[bytes]) -> bytes:
+    """Extract the raw value of a gob/FlatBuffers-like field that ends at the next known field name."""
+    start = data.find(field)
+    if start < 0:
+        return b""
+    start += len(field)
+    end = len(data)
+    for stop in stop_fields:
+        idx = data.find(stop, start)
+        if 0 <= idx < end:
+            end = idx
+    return data[start:end]
+
+
+def _extract_gob_uint(data: bytes, field: bytes) -> Optional[int]:
+    """Decode an unsigned gob-style varint that follows *field* in *data*."""
+    start = data.find(field)
+    if start < 0:
+        return None
+    start += len(field)
+    try:
+        value, _ = _decode_varint(data, start)
+    except Exception:
+        return None
+    return value
+
+
+def _extract_sha256_digest(data: bytes) -> Optional[str]:
+    """Return the first sha256:... digest string found in *data*."""
+    m = re.search(rb"sha256:[a-f0-9]{64}", data)
+    if m:
+        return m.group().decode("utf-8")
+    return None
+
+
+class ContainerdImageStore:
+    """Image/layer backend for Docker installations using the containerd image store."""
+
+    # Namespace Docker uses in the system containerd instance
+    NAMESPACE = "moby"
+
+    def __init__(self, docker_root: Path, containerd_root: Path):
+        self.docker_root = docker_root
+        self.containerd_root = containerd_root
+        self.content_dir = containerd_root / "io.containerd.content.v1.content" / "blobs" / "sha256"
+        self.snapshotter_dir = containerd_root / "io.containerd.snapshotter.v1.overlayfs"
+        self.identity_cache_path = docker_root / "image" / "identity-cache.db"
+        self.meta_db_path = containerd_root / "io.containerd.metadata.v1.bolt" / "meta.db"
+        self.snapshotter_meta_db_path = self.snapshotter_dir / "metadata.db"
+
         self.warnings: list[str] = []
+        self._identity_map: dict[str, tuple[str, str]] = {}   # image_id -> (digest, platform)
+        self._tag_to_digest: dict[str, str] = {}
+        self._digest_to_image_id: dict[str, str] = {}
+        self._snapshot_to_dir: dict[str, str] = {}
+
+        self._load_identity_cache()
+        self._load_image_tags()
+        self._load_snapshotter_metadata()
+
+    # ── Loading metadata ─────────────────────────────────────────────────────
+
+    def _load_identity_cache(self):
+        try:
+            from boltdb import BoltDB
+        except ImportError:
+            return
+        if not self.identity_cache_path.exists():
+            return
+        try:
+            with BoltDB(self.identity_cache_path) as db:
+                bucket = db.bucket("image-identity-cache-v1")
+                if bucket is None:
+                    return
+                for key, _ in bucket.items():
+                    key_s = key.decode("utf-8", errors="replace")
+                    parts = key_s.split("|")
+                    if len(parts) >= 2 and parts[0].startswith("sha256:") and parts[1].startswith("sha256:"):
+                        image_id = _strip_sha256(parts[0])
+                        digest = parts[1]
+                        platform = parts[2] if len(parts) > 2 else ""
+                        self._identity_map[image_id] = (digest, platform)
+                        self._digest_to_image_id[digest] = image_id
+                        # If the digest itself equals the image_id, treat digest as config digest
+                        if digest == parts[0]:
+                            self._digest_to_image_id[digest] = image_id
+        except Exception as exc:
+            self.warnings.append(f"[!] failed to read identity cache: {exc}")
+
+    def _load_image_tags(self):
+        """Map image tags -> manifest/index digest (which doubles as the Docker image ID)."""
+        try:
+            from boltdb import BoltDB
+        except ImportError:
+            return
+        if not self.meta_db_path.exists():
+            return
+        try:
+            with BoltDB(self.meta_db_path) as db:
+                v1 = db.bucket("v1")
+                if v1 is None:
+                    return
+                moby = v1.get_bucket(self.NAMESPACE.encode("utf-8"))
+                if moby is None:
+                    return
+                images_bucket = moby.get_bucket(b"images")
+                if images_bucket is None:
+                    return
+                for name_bytes, value in images_bucket.items():
+                    name = name_bytes.decode("utf-8", errors="replace")
+                    target = None
+                    if len(value) == 16:
+                        # Nested bucket layout used by some containerd versions
+                        image_bucket = images_bucket.get_bucket(name_bytes)
+                        if image_bucket is not None:
+                            target = image_bucket.get(b"target")
+                    else:
+                        # Serialized image record; target descriptor is embedded
+                        target = value
+                    if not target:
+                        continue
+                    digest = _extract_sha256_digest(target)
+                    if digest:
+                        self._tag_to_digest[name] = digest
+        except Exception as exc:
+            self.warnings.append(f"[!] failed to read image tags: {exc}")
+
+    def _load_snapshotter_metadata(self):
+        """Map snapshot key/name -> on-disk snapshot directory id."""
+        try:
+            from boltdb import BoltDB
+        except ImportError:
+            return
+        if not self.snapshotter_meta_db_path.exists():
+            return
+        try:
+            with BoltDB(self.snapshotter_meta_db_path) as db:
+                v1 = db.bucket("v1")
+                if v1 is None:
+                    return
+                snapshots = v1.get_bucket(b"snapshots")
+                if snapshots is None:
+                    return
+                for name_bytes, value in snapshots.items():
+                    name = name_bytes.decode("utf-8", errors="replace")
+                    dir_id: Optional[str] = None
+                    if len(value) == 16:
+                        # Newer containerd: each snapshot is a nested bucket with an "id" key
+                        bucket = snapshots.get_bucket(name_bytes)
+                        if bucket is not None:
+                            id_val = bucket.get(b"id")
+                            if id_val:
+                                dir_id = str(int.from_bytes(id_val, "little"))
+                    else:
+                        # Older/FlatBuffers-like serialized Snapshot struct
+                        uid = _extract_gob_uint(value, b"id")
+                        if uid is not None:
+                            dir_id = str(uid)
+                    if dir_id:
+                        self._snapshot_to_dir[name] = dir_id
+        except Exception as exc:
+            self.warnings.append(f"[!] snapshotter metadata.db unreadable: {exc}")
 
     # ── Image enumeration ────────────────────────────────────────────────────
+
+    def images(self) -> list[dict]:
+        result = []
+        for image_id, (digest, platform) in self._identity_map.items():
+            cfg = self._read_image_config(digest, platform)
+            if cfg is None:
+                continue
+            tags = [tag for tag, d in self._tag_to_digest.items()
+                    if _strip_sha256(d) == _strip_sha256(digest) or _strip_sha256(d) == image_id]
+            result.append({"id": image_id, "config": cfg, "tags": tags})
+        return result
+
+    def resolve_image(self, prefix: str) -> dict:
+        matches = [i for i in self.images() if i["id"].startswith(prefix)]
+        if not matches:
+            raise ValueError(f"No image matching '{prefix}'")
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous prefix '{prefix}': {[short(m['id']) for m in matches]}")
+        return matches[0]
+
+    # ── Content blob reading ─────────────────────────────────────────────────
+
+    def _read_blob(self, digest: str) -> Optional[bytes]:
+        blob_id = _strip_sha256(digest)
+        path = self.content_dir / blob_id
+        if not path.exists():
+            return None
+        try:
+            return path.read_bytes()
+        except Exception as exc:
+            self.warnings.append(f"[!] cannot read blob {digest}: {exc}")
+            return None
+
+    def _read_json_blob(self, digest: str) -> Optional[dict]:
+        data = self._read_blob(digest)
+        if data is None:
+            return None
+        try:
+            return json.loads(data)
+        except Exception as exc:
+            self.warnings.append(f"[!] invalid JSON blob {digest}: {exc}")
+            return None
+
+    def _read_image_config(self, digest: str, platform: str = "") -> Optional[dict]:
+        """Given a content digest (config, manifest, or index), return the OCI image config."""
+        blob = self._read_json_blob(digest)
+        if blob is None:
+            return None
+
+        media_type = blob.get("mediaType", "")
+        if media_type in ("application/vnd.oci.image.config.v1+json",
+                          "application/vnd.docker.container.image.v1+json"):
+            return blob
+
+        # Multi-platform index
+        if media_type in ("application/vnd.oci.image.index.v1+json",
+                          "application/vnd.docker.distribution.manifest.list.v2+json"):
+            manifests = blob.get("manifests", [])
+            target = self._pick_manifest(manifests, platform)
+            if target is None and manifests:
+                target = manifests[0]
+            if target is None:
+                return None
+            return self._read_image_config(target.get("digest", ""), platform)
+
+        # Single-platform manifest
+        if media_type in ("application/vnd.oci.image.manifest.v1+json",
+                          "application/vnd.docker.distribution.manifest.v2+json"):
+            cfg_digest = blob.get("config", {}).get("digest", "")
+            if cfg_digest:
+                return self._read_json_blob(cfg_digest)
+            return None
+
+        # Heuristic: if it has rootfs, it's already a config
+        if "rootfs" in blob:
+            return blob
+        return None
+
+    def _pick_manifest(self, manifests: list[dict], platform: str) -> Optional[dict]:
+        if not platform:
+            return manifests[0] if manifests else None
+        parts = platform.split("/")
+        os_name = parts[0]
+        arch = parts[1] if len(parts) > 1 else ""
+        variant = parts[2] if len(parts) > 2 else ""
+        for m in manifests:
+            p = m.get("platform", {})
+            if p.get("os") == os_name and p.get("architecture") == arch:
+                if not variant or p.get("variant") == variant:
+                    return m
+        return manifests[0] if manifests else None
+
+    # ── Tags and pull sources ────────────────────────────────────────────────
+
+    def image_tags(self) -> dict[str, list[str]]:
+        """Return image_id -> [tag, ...].
+
+        In the containerd image store the manifest/index digest is used as the
+        Docker image ID, so tag digests map directly to image IDs.
+        """
+        result: dict[str, list[str]] = {}
+        for tag, digest in self._tag_to_digest.items():
+            image_id = _strip_sha256(digest)
+            if image_id:
+                result.setdefault(image_id, []).append(tag)
+        return result
+
+    def image_pull_sources(self, image_id: str) -> list[str]:
+        """Return the registry/repository the image was pulled from.
+
+        The distribution.source.* labels are stored on the image's own
+        manifest/index content blob, which is keyed by the Docker image ID.
+        """
+        try:
+            from boltdb import BoltDB
+        except ImportError:
+            return []
+        if not self.meta_db_path.exists():
+            return []
+        sources: list[str] = []
+        try:
+            with BoltDB(self.meta_db_path) as db:
+                v1 = db.bucket("v1")
+                if v1 is None:
+                    return []
+                moby = v1.get_bucket(self.NAMESPACE.encode("utf-8"))
+                if moby is None:
+                    return []
+                content = moby.get_bucket(b"content")
+                if content is None:
+                    return []
+                blob_bucket = content.get_bucket(b"blob")
+                if blob_bucket is None:
+                    return []
+                blob = blob_bucket.get_bucket(f"sha256:{image_id}".encode("utf-8"))
+                if blob is None:
+                    return []
+                labels = blob.get_bucket(b"labels")
+                if labels is not None:
+                    for k, v in labels.items():
+                        if b"distribution.source." in k:
+                            src = v.decode("utf-8", errors="replace")
+                            if src and src not in sources:
+                                sources.append(src)
+        except Exception:
+            pass
+        return sources
+
+    # ── Layer resolution ─────────────────────────────────────────────────────
+
+    def image_cache_ids(self, image_id: str) -> list[Optional[str]]:
+        digest, platform = self._identity_map.get(image_id, (None, None))
+        if not digest:
+            return []
+        cfg = self._read_image_config(digest, platform)
+        if cfg is None:
+            return []
+        diff_ids = cfg.get("rootfs", {}).get("diff_ids", [])
+        if not diff_ids:
+            return []
+
+        # Snapshot keys for image layers are Docker-style chain IDs of the diff_ids.
+        cids = chain_id(diff_ids)
+        result = []
+        for cid in cids:
+            snapshot_key = f"sha256:{cid}"
+            dir_id = self._snapshot_to_dir.get(snapshot_key)
+            if dir_id is None:
+                # Fallback: try to locate a matching snapshot directory by walking.
+                dir_id = self._find_snapshot_dir(snapshot_key)
+            result.append(dir_id)
+        return result
+
+    def _find_snapshot_dir(self, snapshot_key: str) -> Optional[str]:
+        """Try to find a snapshot fs/ directory matching the given key."""
+        snapshots_dir = self.snapshotter_dir / "snapshots"
+        if not snapshots_dir.exists():
+            return None
+        for p in snapshots_dir.iterdir():
+            if not p.is_dir():
+                continue
+            if p.name == snapshot_key or (p / "fs").exists():
+                # Without metadata.db we cannot reliably name-map; but if the
+                # snapshotter happens to use the key as directory name, use it.
+                # Also accept numeric directories tentatively.
+                if p.name == snapshot_key:
+                    return p.name
+        return None
+
+    def layer_diff_dir(self, cache_id: str) -> Optional[Path]:
+        d = self.snapshotter_dir / "snapshots" / cache_id / "fs"
+        return d if d.exists() else None
+
+    def _snapshot_dir_id(self, snapshot_name: str) -> Optional[str]:
+        """Map a snapshot name to its on-disk directory id."""
+        if snapshot_name in self._snapshot_to_dir:
+            return self._snapshot_to_dir[snapshot_name]
+        # Parent/init snapshot names in containerd meta.db omit the
+        # "moby/<seq>/" prefix used by the snapshotter metadata.db.
+        for key, dir_id in self._snapshot_to_dir.items():
+            if key.endswith("/" + snapshot_name):
+                return dir_id
+        return None
+
+    # ── Container layer resolution ───────────────────────────────────────────
+
+    def container_upper_id(self, container_id: str) -> Optional[str]:
+        """Return the directory id of the container's writable upper layer."""
+        names = self._container_snapshot_names(container_id)
+        if not names:
+            return None
+        # First name is the active/upper snapshot; second (if present) is -init.
+        upper_name = names[0].decode("utf-8", errors="replace")
+        return self._snapshot_dir_id(upper_name)
+
+    def container_init_id(self, container_id: str) -> Optional[str]:
+        """Return the directory id of the container's init layer, if present."""
+        names = self._container_snapshot_names(container_id)
+        if len(names) < 2:
+            return None
+        init_name = names[1].decode("utf-8", errors="replace")
+        return self._snapshot_dir_id(init_name)
+
+    def _container_snapshot_names(self, container_id: str) -> list[bytes]:
+        """Read containerd meta.db for the snapshot names belonging to a container."""
+        try:
+            from boltdb import BoltDB
+        except ImportError:
+            return []
+        if not self.meta_db_path.exists():
+            return []
+        try:
+            with BoltDB(self.meta_db_path) as db:
+                v1 = db.bucket("v1")
+                if v1 is None:
+                    return []
+                moby = v1.get_bucket(self.NAMESPACE.encode("utf-8"))
+                if moby is None:
+                    return []
+                snapshots = moby.get_bucket(b"snapshots")
+                if snapshots is None:
+                    return []
+                overlayfs = snapshots.get_bucket(b"overlayfs")
+                if overlayfs is None:
+                    return []
+                value = overlayfs.get(container_id.encode("utf-8"))
+                if not value:
+                    return []
+                # The value is a gob/FlatBuffers-like serialized snapshots.Info.
+                # It contains "name" (active/upper snapshot) and "parent" (init snapshot).
+                stop_fields = [b"createdat", b"id", b"kind", b"parent", b"size", b"inodes", b"labels", b"updatedat", b"name"]
+                upper = _extract_gob_field(value, b"name", stop_fields)
+                init = _extract_gob_field(value, b"parent", stop_fields)
+                result: list[bytes] = []
+                if upper:
+                    result.append(upper)
+                if init:
+                    result.append(init)
+                return result
+        except Exception as exc:
+            self.warnings.append(f"[!] failed to read container snapshots for {container_id[:12]}: {exc}")
+            return []
+
+
+class ClassicImageStore:
+    """Image/layer backend for the classic Docker overlay2 imagedb layout."""
+
+    def __init__(self, docker_root: Path):
+        self.docker_root = docker_root
+        self.image_db = docker_root / "image" / "overlay2"
+        self.overlay2 = docker_root / "overlay2"
+        self.warnings: list[str] = []
 
     def images(self) -> list[dict]:
         img_dir = self.image_db / "imagedb" / "content" / "sha256"
@@ -132,6 +619,163 @@ class DockerRoot:
         if len(matches) > 1:
             raise ValueError(f"Ambiguous prefix '{prefix}': {[short(m['id']) for m in matches]}")
         return matches[0]
+
+    def image_tags(self) -> dict[str, list[str]]:
+        repo_file = self.image_db / "repositories.json"
+        if not repo_file.exists():
+            return {}
+        try:
+            data = json.loads(repo_file.read_text())
+        except Exception:
+            return {}
+        result: dict[str, list[str]] = {}
+        for _repo, tags in data.get("Repositories", {}).items():
+            for tag, full_id in tags.items():
+                img_id = full_id.removeprefix("sha256:")
+                result.setdefault(img_id, []).append(tag)
+        return result
+
+    def image_pull_sources(self, image_id: str) -> list[str]:
+        img_path = self.image_db / "imagedb" / "content" / "sha256" / image_id
+        try:
+            cfg = json.loads(img_path.read_text())
+        except Exception:
+            return []
+
+        diff_ids = cfg.get("rootfs", {}).get("diff_ids", [])
+        meta_dir = self.image_db / "distribution" / "v2metadata-by-diffid" / "sha256"
+        seen: dict[str, None] = {}
+
+        for did in diff_ids:
+            meta_file = meta_dir / did.removeprefix("sha256:")
+            if not meta_file.exists():
+                continue
+            try:
+                for entry in json.loads(meta_file.read_text()):
+                    src = entry.get("SourceRepository", "")
+                    if src:
+                        seen[src] = None
+            except Exception:
+                pass
+
+        if seen:
+            return list(seen)
+
+        repo_file = self.image_db / "repositories.json"
+        try:
+            data = json.loads(repo_file.read_text())
+        except Exception:
+            return []
+        repos: list[str] = []
+        for repo_name, tags in data.get("Repositories", {}).items():
+            for full_id in tags.values():
+                if full_id.removeprefix("sha256:") == image_id and repo_name not in repos:
+                    repos.append(repo_name)
+        return repos
+
+    def image_cache_ids(self, image_id: str) -> list[Optional[str]]:
+        img_path = self.image_db / "imagedb" / "content" / "sha256" / image_id
+        cfg = json.loads(img_path.read_text())
+        diff_ids = cfg.get("rootfs", {}).get("diff_ids", [])
+        if not diff_ids:
+            return []
+
+        cids = chain_id(diff_ids)
+        cache_ids = []
+        for cid in cids:
+            cache_id_file = self.image_db / "layerdb" / "sha256" / cid / "cache-id"
+            if cache_id_file.exists():
+                cache_ids.append(cache_id_file.read_text().strip())
+            else:
+                cache_ids.append(None)
+        return cache_ids
+
+    def layer_diff_dir(self, cache_id: str) -> Optional[Path]:
+        d = self.overlay2 / cache_id / "diff"
+        return d if d.exists() else None
+
+    def container_upper_id(self, container_id: str) -> Optional[str]:
+        """Return the overlay2 cache-ID of the container's writable upper layer."""
+        mount_id_file = self.image_db / "layerdb" / "mounts" / container_id / "mount-id"
+        if mount_id_file.exists():
+            return mount_id_file.read_text().strip()
+        init_id_file = self.image_db / "layerdb" / "mounts" / container_id / "init-id"
+        if init_id_file.exists():
+            init_id = init_id_file.read_text().strip()
+            upper = init_id.removesuffix("-init")
+            if (self.overlay2 / upper).exists():
+                return upper
+        return None
+
+    def container_init_id(self, container_id: str) -> Optional[str]:
+        """Return the overlay2 cache-ID of the container's -init layer, if present."""
+        init_id_file = self.image_db / "layerdb" / "mounts" / container_id / "init-id"
+        if init_id_file.exists():
+            return init_id_file.read_text().strip()
+        mount_id_file = self.image_db / "layerdb" / "mounts" / container_id / "mount-id"
+        if mount_id_file.exists():
+            candidate = mount_id_file.read_text().strip() + "-init"
+            if (self.overlay2 / candidate).exists():
+                return candidate
+        return None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Docker layout reader
+# ──────────────────────────────────────────────────────────────────────────────
+
+class DockerRoot:
+    """Wraps a (possibly offline) Docker data directory."""
+
+    def __init__(self, root: Path):
+        # Accept both the raw mount and a path that already ends in var/lib/docker
+        for candidate in [root, root / "var" / "lib" / "docker", root / "lib" / "docker"]:
+            if (candidate / "overlay2").exists() or (candidate / "image").exists():
+                self.root = candidate
+                break
+        else:
+            self.root = root  # best effort
+
+        self.overlay2    = self.root / "overlay2"
+        self.image_db    = self.root / "image" / "overlay2"
+        self.containers  = self.root / "containers"
+        self.warnings: list[str] = []
+
+        # Image backend: classic overlay2 imagedb, or containerd image store.
+        containerd_root = self._find_containerd_root()
+        if containerd_root and self._uses_containerd_image_store(containerd_root):
+            self._image_store: ClassicImageStore | ContainerdImageStore = ContainerdImageStore(self.root, containerd_root)
+        else:
+            self._image_store = ClassicImageStore(self.root)
+
+    def _find_containerd_root(self) -> Optional[Path]:
+        """Return the containerd data root used by this Docker engine, if any."""
+        # Docker-managed containerd
+        candidate = self.root / "containerd"
+        if (candidate / "io.containerd.content.v1.content").exists():
+            return candidate
+        # System containerd (common on Fedora / modern Docker)
+        candidate = Path("/var/lib/containerd")
+        if (candidate / "io.containerd.content.v1.content").exists():
+            return candidate
+        return None
+
+    def _uses_containerd_image_store(self, containerd_root: Path) -> bool:
+        """True if Docker is using the containerd image store for this root."""
+        # Classic imagedb present -> not containerd store
+        if (self.root / "image" / "overlay2" / "imagedb" / "content" / "sha256").exists():
+            return False
+        identity_cache = self.root / "image" / "identity-cache.db"
+        content_store = containerd_root / "io.containerd.content.v1.content"
+        return identity_cache.exists() and content_store.exists()
+
+    # ── Image enumeration ────────────────────────────────────────────────────
+
+    def images(self) -> list[dict]:
+        return self._image_store.images()
+
+    def resolve_image(self, prefix: str) -> dict:
+        return self._image_store.resolve_image(prefix)
 
     # ── Container enumeration ────────────────────────────────────────────────
 
@@ -179,34 +823,11 @@ class DockerRoot:
 
     def image_cache_ids(self, image_id: str) -> list[Optional[str]]:
         """Return overlay2 cache-IDs for an image's layers, bottom-to-top."""
-        img_path = self.image_db / "imagedb" / "content" / "sha256" / image_id
-        cfg = json.loads(img_path.read_text())
-        diff_ids = cfg.get("rootfs", {}).get("diff_ids", [])
-        if not diff_ids:
-            return []
-
-        cids = chain_id(diff_ids)
-        cache_ids = []
-        for cid in cids:
-            cache_id_file = self.image_db / "layerdb" / "sha256" / cid / "cache-id"
-            if cache_id_file.exists():
-                cache_ids.append(cache_id_file.read_text().strip())
-            else:
-                cache_ids.append(None)
-        return cache_ids
+        return self._image_store.image_cache_ids(image_id)
 
     def container_upper_id(self, container_id: str) -> Optional[str]:
         """Return the overlay2 cache-ID of the container's writable upper layer."""
-        mount_id_file = self.image_db / "layerdb" / "mounts" / container_id / "mount-id"
-        if mount_id_file.exists():
-            return mount_id_file.read_text().strip()
-        init_id_file = self.image_db / "layerdb" / "mounts" / container_id / "init-id"
-        if init_id_file.exists():
-            init_id = init_id_file.read_text().strip()
-            upper = init_id.removesuffix("-init")
-            if (self.overlay2 / upper).exists():
-                return upper
-        return None
+        return self._image_store.container_upper_id(container_id)
 
     def container_init_id(self, container_id: str) -> Optional[str]:
         """Return the overlay2 cache-ID of the container's -init layer, if present.
@@ -215,82 +836,18 @@ class DockerRoot:
         /dev, /proc, /sys mount-point stubs into the init layer at container
         creation time.
         """
-        init_id_file = self.image_db / "layerdb" / "mounts" / container_id / "init-id"
-        if init_id_file.exists():
-            return init_id_file.read_text().strip()
-        mount_id_file = self.image_db / "layerdb" / "mounts" / container_id / "mount-id"
-        if mount_id_file.exists():
-            candidate = mount_id_file.read_text().strip() + "-init"
-            if (self.overlay2 / candidate).exists():
-                return candidate
-        return None
+        return self._image_store.container_init_id(container_id)
 
     def image_tags(self) -> dict[str, list[str]]:
         """Read repositories.json → image_id → [tag, …]."""
-        repo_file = self.image_db / "repositories.json"
-        if not repo_file.exists():
-            return {}
-        try:
-            data = json.loads(repo_file.read_text())
-        except Exception:
-            return {}
-        result: dict[str, list[str]] = {}
-        for _repo, tags in data.get("Repositories", {}).items():
-            for tag, full_id in tags.items():
-                img_id = full_id.removeprefix("sha256:")
-                result.setdefault(img_id, []).append(tag)
-        return result
+        return self._image_store.image_tags()
 
     def image_pull_sources(self, image_id: str) -> list[str]:
-        """Return the registry/repository the image was pulled from.
-
-        Reads distribution v2metadata-by-diffid files, which Docker writes for
-        every layer when an image is pulled.  Each file is a JSON array of
-        {"SourceRepository": "<registry>/<repo>", "Digest": "sha256:...", ...}.
-        Falls back to repository names from repositories.json when the
-        distribution directory is absent (e.g. locally built images).
-        """
-        img_path = self.image_db / "imagedb" / "content" / "sha256" / image_id
-        try:
-            cfg = json.loads(img_path.read_text())
-        except Exception:
-            return []
-
-        diff_ids = cfg.get("rootfs", {}).get("diff_ids", [])
-        meta_dir = self.image_db / "distribution" / "v2metadata-by-diffid" / "sha256"
-        seen: dict[str, None] = {}  # ordered set
-
-        for did in diff_ids:
-            meta_file = meta_dir / did.removeprefix("sha256:")
-            if not meta_file.exists():
-                continue
-            try:
-                for entry in json.loads(meta_file.read_text()):
-                    src = entry.get("SourceRepository", "")
-                    if src:
-                        seen[src] = None
-            except Exception:
-                pass
-
-        if seen:
-            return list(seen)
-
-        # Fallback: extract repository names from repositories.json
-        repo_file = self.image_db / "repositories.json"
-        try:
-            data = json.loads(repo_file.read_text())
-        except Exception:
-            return []
-        repos: list[str] = []
-        for repo_name, tags in data.get("Repositories", {}).items():
-            for full_id in tags.values():
-                if full_id.removeprefix("sha256:") == image_id and repo_name not in repos:
-                    repos.append(repo_name)
-        return repos
+        """Return the registry/repository the image was pulled from."""
+        return self._image_store.image_pull_sources(image_id)
 
     def layer_diff_dir(self, cache_id: str) -> Optional[Path]:
-        d = self.overlay2 / cache_id / "diff"
-        return d if d.exists() else None
+        return self._image_store.layer_diff_dir(cache_id)
 
     def container_log_path(self, container_id: str) -> Optional[Path]:
         """Return the path to the container's JSON log file, if present."""
