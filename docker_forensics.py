@@ -305,7 +305,8 @@ class ContainerdImageStore:
                         if bucket is not None:
                             id_val = bucket.get(b"id")
                             if id_val:
-                                dir_id = str(int.from_bytes(id_val, "little"))
+                                # id is stored as a gob-style varint
+                                dir_id = str(_decode_varint(id_val, 0)[0])
                     else:
                         # Older/FlatBuffers-like serialized Snapshot struct
                         uid = _extract_gob_uint(value, b"id")
