@@ -194,6 +194,25 @@ class TestOverlayMerger:
         assert not (output / "data" / "old_file").exists()
         assert (output / "data" / "new_file").read_text() == "new"
 
+    def test_symlink_to_directory_is_preserved(self, tmp_path):
+        """os.walk lists symlink-to-directory entries in dirnames; they must not
+        be created as real directories during merge."""
+        import os
+        root = tmp_path / "docker"
+        (root / "overlay2").mkdir(parents=True)
+        (root / "image" / "overlay2").mkdir(parents=True)
+        dr = DockerRoot(root)
+
+        layer = root / "overlay2" / "layer1" / "diff"
+        layer.mkdir(parents=True)
+        os.symlink("/usr/lib", layer / "lib64")
+
+        output = tmp_path / "out"
+        OverlayMerger(dr).merge(["layer1"], output)
+
+        assert (output / "lib64").is_symlink()
+        assert os.readlink(output / "lib64") == "/usr/lib"
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Diff helpers
@@ -273,6 +292,35 @@ class TestCollectDiff:
         assert changes[0]["type"] == "sym"
         assert changes[0]["note"] == "/usr/bin/python3"
         assert changes[0]["change"] == "A"
+
+    def test_symlink_to_directory_reported(self, tmp_path):
+        """Symlinks pointing at directories must appear in the diff output."""
+        import os
+        diff = tmp_path / "diff"
+        diff.mkdir()
+        os.symlink("/usr/lib", diff / "lib64")
+
+        changes = _collect_diff(diff, set())
+        assert len(changes) == 1
+        assert changes[0]["type"] == "sym"
+        assert changes[0]["path"] == "/lib64"
+        assert changes[0]["note"] == "/usr/lib"
+
+    def test_opaque_whiteout_marks_contents_added(self, tmp_path):
+        """Files inside an opaque-whiteout'd directory are Added, not Modified."""
+        diff = tmp_path / "diff"
+        d = diff / "data"
+        d.mkdir(parents=True)
+        (d / ".wh..wh..opq").write_text("")
+        (d / "old_file").write_text("new")
+
+        # Pretend the same path existed in the lower layers
+        image_paths = {"data/old_file"}
+        changes = _collect_diff(diff, image_paths)
+
+        by_path = {ch["path"]: ch for ch in changes}
+        assert by_path["/data"]["change"] == "D"
+        assert by_path["/data/old_file"]["change"] == "A"
 
     def test_empty_upper_layer(self, tmp_path):
         diff = tmp_path / "diff"

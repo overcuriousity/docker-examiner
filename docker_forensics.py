@@ -5,15 +5,18 @@ docker_forensics.py — Reassemble and inspect Docker filesystems from forensic 
 Supports Docker's overlay2 storage driver (default since Docker 1.13).
 
 Usage:
-  docker_forensics.py <docker-root> list [--json]
-  docker_forensics.py <docker-root> inspect (image|container) <id-prefix> [--json]
-  docker_forensics.py <docker-root> layers (image|container) <id-prefix> [--json]
-  docker_forensics.py <docker-root> diff container <id-prefix> [--json]
-  docker_forensics.py <docker-root> log <id-prefix> [--json] [--stdout] [--stderr]
-  docker_forensics.py <docker-root> extract (image|container) <id-prefix> <output-dir> [-v]
+  docker_forensics.py [<docker-root>] list [--json]
+  docker_forensics.py [<docker-root>] inspect (image|container) <id-prefix> [--json]
+  docker_forensics.py [<docker-root>] layers (image|container) <id-prefix> [--json]
+  docker_forensics.py [<docker-root>] diff container <id-prefix> [--json]
+  docker_forensics.py [<docker-root>] log <id-prefix> [--json] [--stdout] [--stderr]
+  docker_forensics.py [<docker-root>] extract (image|container) <id-prefix> <output-dir> [-v]
+  docker_forensics.py [<docker-root>] report [-o <path>] [--hash-layers]
+  docker_forensics.py [<docker-root>] --tui
 
 <docker-root> is the path to the Docker data directory on your analysis machine,
-e.g. /mnt/evidence/var/lib/docker  or  /cases/001/docker
+e.g. /mnt/evidence/var/lib/docker  or  /cases/001/docker.
+If omitted, it defaults to /var/lib/docker.
 """
 
 import argparse
@@ -353,6 +356,18 @@ class OverlayMerger:
             rel     = Path(dirpath).relative_to(layer_diff)
             tgt_dir = target / rel
 
+            # ── Symlinks to directories are listed in dirnames by os.walk,
+            #    but must be created as symlinks, not as real directories.
+            symlink_dirs = []
+            real_dirs = []
+            for dname in dirnames:
+                if (Path(dirpath) / dname).is_symlink():
+                    symlink_dirs.append(dname)
+                else:
+                    real_dirs.append(dname)
+            dirnames[:] = real_dirs
+            filenames.extend(symlink_dirs)
+
             tgt_dir.mkdir(parents=True, exist_ok=True)
             try:
                 os.chmod(tgt_dir, stat.S_IMODE(Path(dirpath).stat().st_mode))
@@ -502,17 +517,34 @@ def _collect_diff(diff_dir: Path, image_paths: set[str]) -> list[dict]:
     Returns a list of dicts with keys: change, type, path, size_bytes, note.
     """
     changes: list[dict] = []
+    opaque_ancestors: set[Path] = set()
 
     for dirpath, dirnames, filenames in os.walk(diff_dir, followlinks=False):
         rel = Path(dirpath).relative_to(diff_dir)
 
-        # Opaque whiteout: this entire directory was replaced in the container
+        # Symlinks to directories are listed in dirnames by os.walk, but they
+        # are file-like entries and must be reported as symlinks.
+        symlink_dirs = []
+        real_dirs = []
+        for dname in dirnames:
+            if (Path(dirpath) / dname).is_symlink():
+                symlink_dirs.append(dname)
+            else:
+                real_dirs.append(dname)
+        dirnames[:] = real_dirs
+        filenames.extend(symlink_dirs)
+
+        in_opaque = any(rel == op or rel.is_relative_to(op) for op in opaque_ancestors)
+
+        # Opaque whiteout: this entire directory was replaced in the container.
+        # Everything below it is classified as Added, not Modified.
         if ".wh..wh..opq" in filenames:
             p = "/" + str(rel) if str(rel) != "." else "/"
             changes.append({
                 "change": "D", "type": "opq", "path": p,
                 "size_bytes": 0, "note": "opaque whiteout (directory replaced)",
             })
+            in_opaque = True
 
         # Whiteout directory entries
         clean_dirs = []
@@ -523,6 +555,8 @@ def _collect_diff(diff_dir: Path, image_paths: set[str]) -> list[dict]:
                                  "size_bytes": 0, "note": ""})
             else:
                 clean_dirs.append(dname)
+                if in_opaque:
+                    opaque_ancestors.add(rel / dname)
         dirnames[:] = clean_dirs
 
         # File entries
@@ -538,7 +572,7 @@ def _collect_diff(diff_dir: Path, image_paths: set[str]) -> list[dict]:
 
             src      = Path(dirpath) / fname
             rel_file = str(rel / fname)       # e.g. "etc/passwd"
-            change   = "M" if rel_file in image_paths else "A"
+            change   = "A" if in_opaque else ("M" if rel_file in image_paths else "A")
             try:
                 size = src.lstat().st_size
             except OSError:
@@ -1957,13 +1991,30 @@ def cmd_report(args, docker: DockerRoot):
 # Entry point
 # ──────────────────────────────────────────────────────────────────────────────
 
+DEFAULT_DOCKER_ROOT = "/var/lib/docker"
+
+_KNOWN_SUBCOMMANDS = {"list", "inspect", "layers", "diff", "log", "extract", "report"}
+
+
+def _argv_with_default_root(argv: list[str]) -> list[str]:
+    """Insert the default Docker root when the first argument is a subcommand/flag."""
+    if not argv:
+        return [DEFAULT_DOCKER_ROOT]
+    first = argv[0]
+    if first in _KNOWN_SUBCOMMANDS or first.startswith("-"):
+        return [DEFAULT_DOCKER_ROOT] + argv
+    return argv
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="%(prog)s [<docker-root>] [--tui] {list,inspect,layers,diff,log,extract,report} ...",
     )
     p.add_argument("docker_root", metavar="<docker-root>",
-                   help="Path to the Docker data directory (e.g. /mnt/evidence/var/lib/docker)")
+                   help="Path to the Docker data directory (e.g. /mnt/evidence/var/lib/docker; "
+                        "defaults to /var/lib/docker if omitted)")
     p.add_argument("--tui", action="store_true",
                    help="Launch interactive TUI (no subcommand required)")
 
@@ -2023,7 +2074,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main():
     parser = build_parser()
-    args   = parser.parse_args()
+    args   = parser.parse_args(_argv_with_default_root(sys.argv[1:]))
     docker = DockerRoot(Path(args.docker_root))
 
     if not docker.root.exists():

@@ -22,26 +22,29 @@ Offline forensic analysis of Docker overlay2 filesystems. A single-file, zero-de
 ## Installation
 
 ```bash
-# Run directly
-python docker_forensics.py <docker-root> ...
+# Run directly (uses /var/lib/docker by default)
+python docker_forensics.py ...
+
+# Or point at an extracted evidence root
+python docker_forensics.py /mnt/evidence/var/lib/docker ...
 
 # Or install as a CLI tool
 pip install .
-docker-forensics <docker-root> ...
+docker-forensics ...
 ```
 
 ## Usage
 
-`<docker-root>` is the path to the Docker data directory on your analysis machine, e.g. `/mnt/evidence/var/lib/docker` or `/cases/001/docker`. The tool also accepts a raw mount root and auto-detects the `var/lib/docker` subdirectory.
+`<docker-root>` is the path to the Docker data directory on your analysis machine, e.g. `/mnt/evidence/var/lib/docker` or `/cases/001/docker`. If omitted, the tool defaults to `/var/lib/docker`. It also accepts a raw mount root and auto-detects the `var/lib/docker` subdirectory.
 
 ```
-docker_forensics.py <docker-root> list [--json]
-docker_forensics.py <docker-root> inspect (image|container) <id-prefix> [--json]
-docker_forensics.py <docker-root> layers  (image|container) <id-prefix> [--json]
-docker_forensics.py <docker-root> diff    container <id-prefix> [--filter {A,M,D}] [--json]
-docker_forensics.py <docker-root> log     <id-prefix> [--json] [--stdout] [--stderr]
-docker_forensics.py <docker-root> extract (image|container) <id-prefix> <output-dir> [-v]
-docker_forensics.py <docker-root> report  [-o <path>] [--hash-layers]
+docker_forensics.py [<docker-root>] list [--json]
+docker_forensics.py [<docker-root>] inspect (image|container) <id-prefix> [--json]
+docker_forensics.py [<docker-root>] layers  (image|container) <id-prefix> [--json]
+docker_forensics.py [<docker-root>] diff    container <id-prefix> [--filter {A,M,D}] [--json]
+docker_forensics.py [<docker-root>] log     <id-prefix> [--json] [--stdout] [--stderr]
+docker_forensics.py [<docker-root>] extract (image|container) <id-prefix> <output-dir> [-v]
+docker_forensics.py [<docker-root>] report  [-o <path>] [--hash-layers]
 ```
 
 ID prefixes work like Docker's own short IDs — you only need enough characters to be unambiguous.
@@ -99,7 +102,7 @@ The report includes:
 Launch the TUI with `--tui` instead of a subcommand:
 
 ```bash
-python docker_forensics.py /mnt/evidence/var/lib/docker --tui
+python docker_forensics.py --tui
 ```
 
 ### Navigation
