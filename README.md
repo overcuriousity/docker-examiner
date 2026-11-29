@@ -30,8 +30,10 @@ python docker_forensics.py /mnt/evidence/var/lib/docker ...
 
 # Or install as a CLI tool
 pip install .
-docker-forensics ...
+docker-examiner ...
 ```
+
+Each release also carries `docker-examiner.pyz`, one runnable file: `python3 docker-examiner.pyz ...`. For machines without network, see `AIRGAP.md`.
 
 ## Usage
 
